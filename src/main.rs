@@ -474,7 +474,7 @@ impl Dashboard {
                         };
                         if should_continue {
                             this.log(format!(
-                                "下次检查：{} 分钟后（网络变化或系统唤醒会提前检查）。",
+                                "下次检查：{} 分钟后（系统唤醒会提前检查）。",
                                 settings.interval.as_secs_f64() / 60.0
                             ));
                         }

@@ -8,9 +8,8 @@ use serde_json::{Map, Value, json};
 use sha1::Sha1;
 #[cfg(feature = "http-dump")]
 use std::cell::RefCell;
-use std::collections::BTreeSet;
 use std::io::Read;
-use std::net::{IpAddr, UdpSocket};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1275,49 +1274,6 @@ fn internet_probe() -> &'static str {
     "offline"
 }
 
-fn route_signature() -> BTreeSet<String> {
-    let mut value = BTreeSet::new();
-    for path in ["/proc/net/route", "/proc/net/ipv6_route"] {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            for line in text.lines().skip(1) {
-                let fields = line.split_whitespace().collect::<Vec<_>>();
-                let default = if path.ends_with("route") && !path.ends_with("ipv6_route") {
-                    fields.len() >= 8 && fields[1] == "00000000"
-                } else {
-                    fields.len() >= 10
-                        && fields[0] == "00000000000000000000000000000000"
-                        && fields[1] == "00"
-                };
-                if default {
-                    let signature = if path.ends_with("ipv6_route") {
-                        format!("{}:{}:{}:{}", fields[9], fields[4], fields[5], fields[8])
-                    } else {
-                        format!(
-                            "{}:{}:{}:{}:{}",
-                            fields[0], fields[2], fields[3], fields[6], fields[7]
-                        )
-                    };
-                    value.insert(format!("{path}:{signature}"));
-                }
-            }
-        }
-    }
-    for destination in ["1.1.1.1:80", "[2606:4700:4700::1111]:80"] {
-        let socket = if destination.starts_with('[') {
-            UdpSocket::bind("[::]:0")
-        } else {
-            UdpSocket::bind("0.0.0.0:0")
-        };
-        if let Ok(socket) = socket
-            && socket.connect(destination).is_ok()
-            && let Ok(address) = socket.local_addr()
-        {
-            value.insert(format!("source:{}", address.ip()));
-        }
-    }
-    value
-}
-
 fn sleep_until_check(
     interval: Duration,
     stopped: &AtomicBool,
@@ -1326,9 +1282,6 @@ fn sleep_until_check(
     let deadline = Instant::now() + interval;
     let mut previous_mono = Instant::now();
     let mut previous_wall = SystemTime::now();
-    let current = route_signature();
-    let mut candidate: Option<BTreeSet<String>> = None;
-    let mut last_route_check = Instant::now();
     while !stopped.load(Ordering::Relaxed) {
         if check_now.is_some_and(|signal| signal.swap(false, Ordering::Relaxed)) {
             return true;
@@ -1337,13 +1290,14 @@ fn sleep_until_check(
         if remaining.is_zero() {
             return true;
         }
-        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        std::thread::sleep(remaining.min(Duration::from_millis(500)));
         if stopped.load(Ordering::Relaxed) {
             return false;
         }
         if check_now.is_some_and(|signal| signal.swap(false, Ordering::Relaxed)) {
             return true;
         }
+        // 休眠期间单调钟不走、墙钟照走，两者差值突然变大就说明系统刚睡醒。
         let mono = Instant::now();
         let wall = SystemTime::now();
         let wall_elapsed = wall.duration_since(previous_wall).unwrap_or_default();
@@ -1353,19 +1307,6 @@ fn sleep_until_check(
         }
         previous_mono = mono;
         previous_wall = wall;
-        if mono.duration_since(last_route_check) < Duration::from_secs(5) {
-            continue;
-        }
-        last_route_check = mono;
-        let next = route_signature();
-        if next == current {
-            candidate = None;
-            continue;
-        }
-        if candidate.as_ref() == Some(&next) {
-            return true;
-        }
-        candidate = Some(next);
     }
     false
 }
@@ -1426,7 +1367,7 @@ pub fn run(settings: Settings, once: bool, check_only: bool, stopped: &AtomicBoo
             break;
         }
         println!(
-            "  下次定时检查：{} 分钟后（路由变化或唤醒后提前检查）",
+            "  下次定时检查：{} 分钟后（唤醒后提前检查）",
             settings.interval.as_secs_f64() / 60.0
         );
         if !sleep_until_check(settings.interval, stopped, None) {
