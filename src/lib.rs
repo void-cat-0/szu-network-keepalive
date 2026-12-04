@@ -454,7 +454,7 @@ fn parse_status(portal: &'static str, data: &Value) -> Option<OnlineStatus> {
             ip,
         )
     };
-    (ok && !account.is_empty() && valid_ip(&ip)).then_some(OnlineStatus {
+    (ok && valid_ip(&ip)).then_some(OnlineStatus {
         portal,
         account,
         ip,
@@ -501,34 +501,6 @@ fn portal_name(portal: &str) -> &'static str {
     } else {
         DORM_NAME
     }
-}
-
-/// 从本机在认证页面里被分配的地址反查当前会话所属 IP。
-///
-/// 宿管/教学区的在线接口有时上报的账号并不是登录账号（例如上报校园卡卡号），
-/// 这种时候只能靠“同一 IP 上的会话就是本机会话”来认领。
-fn portal_local_ip(
-    portal: &str,
-    teaching_http: &PortalHttp,
-    dorm_http: &PortalHttp,
-) -> Option<String> {
-    let config = if portal == "teaching" {
-        teaching_discover(teaching_http).ok()?.0
-    } else {
-        dorm_discover(dorm_http).ok()?
-    };
-    let ip = value_string(config.get("ip")?);
-    valid_ip(&ip).then_some(ip)
-}
-
-fn account_matches(actual: &str, expected: &str) -> bool {
-    let actual = actual
-        .strip_prefix(",0,")
-        .or_else(|| actual.strip_prefix(",1,"))
-        .or_else(|| actual.strip_prefix(",a,"))
-        .or_else(|| actual.strip_prefix(",b,"))
-        .unwrap_or(actual);
-    actual.trim().eq_ignore_ascii_case(expected.trim())
 }
 
 fn auth_failure(data: &Value) -> KeepaliveError {
@@ -700,7 +672,7 @@ fn teaching_crypto_flag(source: &str) -> Option<bool> {
     None
 }
 
-fn teaching_login(http: &PortalHttp, username: &str, password: &str) -> Result<String> {
+fn teaching_login(http: &PortalHttp, username: &str, password: &str) -> Result<()> {
     let (mut config, page, page_url) = teaching_discover(http)?;
     let src = teaching_script_source(&page)
         .ok_or_else(|| error("教学区页面缺少密码处理配置，未提交登录。"))?;
@@ -748,7 +720,7 @@ fn teaching_login(http: &PortalHttp, username: &str, password: &str) -> Result<S
     if result.get("error").and_then(Value::as_str) != Some("ok") {
         return Err(auth_failure(&result));
     }
-    Ok(value_string(config.get("ip").unwrap()))
+    Ok(())
 }
 
 fn srun_parameters(
@@ -947,7 +919,7 @@ fn dorm_status(http: &PortalHttp) -> Result<Option<OnlineStatus>> {
     Ok(parse_status("dorm", &data))
 }
 
-fn dorm_login(http: &PortalHttp, username: &str, password: &str) -> Result<String> {
+fn dorm_login(http: &PortalHttp, username: &str, password: &str) -> Result<()> {
     let found = dorm_discover(http)?;
     let config = found.get("config").unwrap();
     let method = config
@@ -1066,7 +1038,7 @@ fn dorm_login(http: &PortalHttp, username: &str, password: &str) -> Result<Strin
     if !success {
         return Err(auth_failure(&result));
     }
-    Ok(value_string(found.get("ip").unwrap()))
+    Ok(())
 }
 
 pub fn check(
@@ -1129,49 +1101,13 @@ fn check_inner(
             Err(problem) => trace.push(format!("{name}：状态查询失败：{problem}")),
         }
     }
-    if let Some(status) = online
-        .iter()
-        .find(|s| settings.username.is_empty() || account_matches(&s.account, &settings.username))
-    {
+    // 状态接口按请求来源返回本机会话；借道别的设备（热点共享）时同样说明本机
+    // 已有可用出口，所以只要有记录就当在线，不再区分这条会话是不是本机登录的。
+    if let Some(status) = online.first() {
         return Ok((
             CheckResult {
                 state: "online",
-                message: "已确认当前账号在线。".into(),
-                portal: status.portal.into(),
-                account: status.account.clone(),
-                ip: status.ip.clone(),
-            },
-            trace,
-            attempts,
-        ));
-    }
-    if let Some(status) = online.first() {
-        let own_ip = portal_local_ip(status.portal, &teaching_http, &dorm_http);
-        if own_ip.as_deref() == Some(status.ip.as_str()) {
-            let name = portal_name(status.portal);
-            trace.push(format!(
-                "{name}：在线账号 {} 与登录账号不同，按本机 IP {} 判定为本机会话。",
-                status.account, status.ip
-            ));
-            return Ok((
-                CheckResult {
-                    state: "online",
-                    message: format!(
-                        "已在线；在线账号 {} 与登录账号不同，按 IP 判定为本机会话。",
-                        status.account
-                    ),
-                    portal: status.portal.into(),
-                    account: status.account.clone(),
-                    ip: status.ip.clone(),
-                },
-                trace,
-                attempts,
-            ));
-        }
-        return Ok((
-            CheckResult {
-                state: "other_account",
-                message: "当前设备已有其他账号在线；不会注销或替换该账号。".into(),
+                message: format!("已在线：本机出口 IP {} 上的会话在线。", status.ip),
                 portal: status.portal.into(),
                 account: status.account.clone(),
                 ip: status.ip.clone(),
@@ -1232,27 +1168,24 @@ fn check_inner(
                 dorm_status as fn(&PortalHttp) -> Result<Option<OnlineStatus>>,
             )
         };
-        let expected_ip = match login {
-            Ok(ip) => ip,
-            Err(problem) => {
-                trace.push(format!("{name} 登录未完成：{problem}"));
-                attempts.push(LoginAttempt { portal, ok: false });
-                if problem.0.contains("自动重试已暂停") {
-                    return Ok((
-                        CheckResult {
-                            state: "needs_attention",
-                            message: problem.to_string(),
-                            portal: portal.to_owned(),
-                            account: String::new(),
-                            ip: String::new(),
-                        },
-                        trace,
-                        attempts,
-                    ));
-                }
-                continue;
+        if let Err(problem) = login {
+            trace.push(format!("{name} 登录未完成：{problem}"));
+            attempts.push(LoginAttempt { portal, ok: false });
+            if problem.0.contains("自动重试已暂停") {
+                return Ok((
+                    CheckResult {
+                        state: "needs_attention",
+                        message: problem.to_string(),
+                        portal: portal.to_owned(),
+                        account: String::new(),
+                        ip: String::new(),
+                    },
+                    trace,
+                    attempts,
+                ));
             }
-        };
+            continue;
+        }
         let mut reason = String::from("在线状态接口没有返回在线记录");
         for _ in 0..3 {
             for _ in 0..10 {
@@ -1267,35 +1200,18 @@ fn check_inner(
                 &dorm_http
             }) {
                 Ok(Some(status)) => {
-                    let matches = account_matches(&status.account, &settings.username);
-                    if status.ip == expected_ip {
-                        if !matches {
-                            trace.push(format!(
-                                "{name}：在线账号 {} 与登录账号不同，按 IP {expected_ip} 判定为本机会话。",
-                                status.account
-                            ));
-                        }
-                        attempts.push(LoginAttempt { portal, ok: true });
-                        return Ok((
-                            CheckResult {
-                                state: "online",
-                                message: "登录成功，并已通过在线状态接口确认。".into(),
-                                portal: portal.to_owned(),
-                                account: status.account,
-                                ip: status.ip,
-                            },
-                            trace,
-                            attempts,
-                        ));
-                    }
-                    reason = if matches {
-                        format!(
-                            "在线记录 IP {} 与本次提交的 {expected_ip} 不一致",
-                            status.ip
-                        )
-                    } else {
-                        format!("在线账号 {} 与当前账号不一致", status.account)
-                    };
+                    attempts.push(LoginAttempt { portal, ok: true });
+                    return Ok((
+                        CheckResult {
+                            state: "online",
+                            message: "登录成功，并已通过在线状态接口确认。".into(),
+                            portal: portal.to_owned(),
+                            account: status.account,
+                            ip: status.ip,
+                        },
+                        trace,
+                        attempts,
+                    ));
                 }
                 Ok(None) => reason = String::from("在线状态接口没有返回在线记录"),
                 Err(problem) => reason = format!("在线状态查询失败：{problem}"),
@@ -1592,7 +1508,7 @@ mod tests {
     }
 
     #[test]
-    fn online_status_requires_account_and_valid_ip() {
+    fn online_status_requires_success_and_valid_ip() {
         assert!(
             parse_status(
                 "teaching",
@@ -1617,9 +1533,24 @@ mod tests {
     }
 
     #[test]
-    fn other_account_is_never_treated_as_ours() {
-        assert!(!account_matches("someone", "test"));
-        assert!(account_matches(",0,test", "test"));
+    fn online_status_requires_valid_ip() {
+        assert!(
+            parse_status(
+                "dorm",
+                &json!({"result":1,"uid":"6220012345","v4ip":"172.30.34.70"})
+            )
+            .is_some()
+        );
+        assert!(
+            parse_status(
+                "dorm",
+                &json!({"result":1,"uid":"6220012345","v4ip":"10.0.0.1"})
+            )
+            .is_some()
+        );
+        assert!(
+            parse_status("dorm", &json!({"result":0,"uid":"x","v4ip":"172.30.34.70"})).is_none()
+        );
     }
 
     #[test]

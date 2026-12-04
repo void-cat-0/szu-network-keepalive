@@ -623,7 +623,6 @@ impl Dashboard {
         let result = snapshot.result;
         let state = match result.state {
             "online" => "已在线",
-            "other_account" => "其他账号在线",
             "needs_attention" => "需要人工处理",
             "unreachable" => "认证入口不可达",
             _ => "未在线",
@@ -719,7 +718,6 @@ impl Dashboard {
         }
         match self.last_result.as_ref().map(|result| result.state) {
             Some("online") => ("已在线", cx.theme().success),
-            Some("other_account") => ("其他账号在线", cx.theme().warning),
             Some("needs_attention") => ("需要处理", cx.theme().danger),
             Some("unreachable") => ("认证入口不可达", cx.theme().danger),
             Some(_) => ("未在线", cx.theme().warning),
