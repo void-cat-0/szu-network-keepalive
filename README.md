@@ -1,6 +1,6 @@
-# SZU 校园网保活（Rust 核心与 GPUI Kit 界面）
+# 深圳大学校园网保活（Rust 核心与 GPUI Kit 界面）
 
-这是 `vendor/szu-campus-keepalive` 的 Rust 核心逻辑复刻，并提供一个基于 Longbridge `gpui-kit` 的原生桌面界面。界面不包含 vendor 的 Web 面板，直接在同一个 GPUI 窗口中展示概览、账号设置和运行日志。
+本项目灵感来自 [xisusu-mutu/szu-campus-keepalive](https://github.com/xisusu-mutu/szu-campus-keepalive)，在此致谢。界面基于 Longbridge `gpui-kit`，不包含上游项目的 Web 面板，直接在同一个 GPUI 窗口中展示概览、账号设置和运行日志。
 
 ## 编译
 
@@ -11,7 +11,7 @@ sudo apt install build-essential pkg-config libfontconfig1-dev libfreetype6-dev 
     libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
 ```
 
-Arch 对应安装 `base-devel pkgconf fontconfig freetype2 libxkbcommon wayland`。缺 fontconfig 的 pkg-config 文件时，`yeslogic-fontconfig-sys` 会让构建直接失败，装上开发包即可，或临时用 `RUST_FONTCONFIG_DLOPEN=1` 绕过。
+Arch 对应安装 `base-devel pkgconf fontconfig freetype2 libxkbcommon wayland`。
 
 开发与自测都用 debug 构建（`[profile.dev]` 设了 `opt-level = 3`，行为接近 release、构建更快）；release 只用于分发。
 
@@ -29,7 +29,7 @@ cargo build --release --bins     # 分发用，产物在 target/release/
 
 ### Windows 交叉编译（标准 Linux）
 
-不需要 WSL / Windows SDK。需要 Rust 的 `x86_64-pc-windows-gnu` 目标、`mingw-w64` 的 `x86_64-w64-mingw32-gcc` / `x86_64-w64-mingw32-windres` 和 `python3`：
+在标准 Linux 上交叉编译，不需要 WSL / Windows SDK。需要 Rust 的 `x86_64-pc-windows-gnu` 目标、`mingw-w64` 的 `x86_64-w64-mingw32-gcc` / `x86_64-w64-mingw32-windres` 和 `python3`：
 
 ```bash
 rustup target add x86_64-pc-windows-gnu
@@ -72,7 +72,7 @@ Linux 没有安装器，把引擎二进制交给 systemd（`/etc/systemd/system/
 
 ```ini
 [Unit]
-Description=SZU campus network keepalive
+Description=深圳大学校园网保活
 After=network-online.target
 Wants=network-online.target
 
@@ -88,7 +88,7 @@ WantedBy=multi-user.target
 
 把 release 版的 `szu-net-engine` 放到 `/usr/local/bin/`，再 `sudo systemctl enable --now szu-keepalived`；日志在 `/var/lib/szu-network-keepalive/service.log`，也可以 `journalctl -u szu-keepalived`。界面仍是 `szu-net-ui`。
 
-**安装**：双击 `SZU-Setup.exe`（会弹 UAC）。它把 `szu-net-engine.exe` 和 `szu-net-ui.exe` 写到 `C:\Program Files\SZU Network Keepalive\`，把引擎注册成自动启动的服务（延迟启动、失败重启 5/15/60 秒），并在**公共桌面**和「所有用户」的开始菜单里各放一个「SZU 校园网保活」快捷方式（指向 `szu-net-ui.exe`），同时写一条 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SzuNetworkKeepalive`（`src/programs.rs`，走注册表 API 而不是 `reg.exe`），所以「设置 → 应用 → 已安装的应用」里能直接看到并卸载。它**不写开机自启动项**：装完后手动运行一次 `szu-net-ui.exe`，在「设置 → 登录时启动托盘」里打开，才会随登录启动托盘（HKCU Run，按用户）。卸载：`SZU-Setup.exe --uninstall`（或在「设置 → 应用」里点卸载），会停服务、删服务、删卸载条目与快捷方式、删掉界面写的 HKCU 自启动项、删安装目录，并清掉 `C:\ProgramData\szu-network-keepalive`（里面有加密保存的校园网密码）。升级就是再跑一次安装包：它会先停服务和界面再覆盖文件——停不下来时（旧版本收不到停止信号会卡在 STOP_PENDING）先撤掉失败重启策略、直接结束引擎进程，再退避重试写文件。安装目录里那份 `szu-net-setup.exe` 副本放在最后写，写不进去（比如旧实例还挂在消息框上攥着自己）只记一行日志、不影响安装结果。从「设置 → 应用」卸载时跑的是安装目录里那份副本，而它正占着要删的目录——Windows 不允许删除运行中的 exe，所以卸载会先把本体复制到 `%TEMP%\szu-network-keepalive-uninstall\szu-net-setup.exe`、提权启动它、原进程退出，由临时副本删干净后再把自己删掉。安装器的每一步都写进 `C:\ProgramData\szu-network-keepalive\startup.log`，装不上时看它比看弹窗有用。
+**安装**：双击 `SZU-Setup.exe`（会弹 UAC）。它把 `szu-net-engine.exe` 和 `szu-net-ui.exe` 写到 `C:\Program Files\SZU Network Keepalive\`，把引擎注册成自动启动的服务（延迟启动、失败重启 5/15/60 秒），并在**公共桌面**和「所有用户」的开始菜单里各放一个指向 `szu-net-ui.exe` 的快捷方式，同时写一条 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SzuNetworkKeepalive`（`src/programs.rs`，走注册表 API 而不是 `reg.exe`），所以「设置 → 应用 → 已安装的应用」里能直接看到并卸载。它**不写开机自启动项**：装完后手动运行一次 `szu-net-ui.exe`，在「设置 → 登录时启动托盘」里打开，才会随登录启动托盘（HKCU Run，按用户）。卸载：`SZU-Setup.exe --uninstall`（或在「设置 → 应用」里点卸载），会停服务、删服务、删卸载条目与快捷方式、删掉界面写的 HKCU 自启动项、删安装目录，并清掉 `C:\ProgramData\szu-network-keepalive`（里面有加密保存的校园网密码）。升级就是再跑一次安装包：它会先停服务和界面再覆盖文件——停不下来时（旧版本收不到停止信号会卡在 STOP_PENDING）先撤掉失败重启策略、直接结束引擎进程，再退避重试写文件。安装目录里那份 `szu-net-setup.exe` 副本放在最后写，写不进去（比如旧实例还挂在消息框上攥着自己）只记一行日志、不影响安装结果。从「设置 → 应用」卸载时跑的是安装目录里那份副本，而它正占着要删的目录——Windows 不允许删除运行中的 exe，所以卸载会先把本体复制到 `%TEMP%\szu-network-keepalive-uninstall\szu-net-setup.exe`、提权启动它、原进程退出，由临时副本删干净后再把自己删掉。安装器的每一步都写进 `C:\ProgramData\szu-network-keepalive\startup.log`，装不上时看它比看弹窗有用。
 
 命令行等价物：`szu-net-setup.exe --install|--uninstall [--quiet]`。
 
@@ -117,7 +117,7 @@ WantedBy=multi-user.target
    `chkstatus` / `rad_user_info` 都是按**请求来源 IP** 返回会话（同一时间两台设备在线时，各设备只能看到自己那条）。返回的 `uid` 是校园卡卡号，与登录用的学号一一对应但接口里拿不到学号，所以账号不参与判定：状态接口有记录就当在线，没有才登录。借道别的设备（手机或另一台机器做热点共享）时也一样——流量既然已经通过那条会话出去，本机就已经在线，不需要再区分会话是不是本机登录的。保活等待期间由系统事件触发提前检查：Windows 用 `PowerRegisterSuspendResumeNotification` 监听休眠恢复、`NotifyIpInterfaceChange` 监听接口变化；Linux 用 logind 的 `PrepareForSleep` 信号和 netlink 的路由/地址事件。这些事件和“立即检查”按钮（或托盘同名项）都会打断等待；事件不可用时每 500 ms 还会比较墙钟与单调钟作为兜底。等待结束时能分辨出原因，日志会写“网络发生变化，提前检查”“系统从休眠中恢复，提前检查”或“到达检查间隔，开始下一轮检查”。一次重连会在几秒内连发链路、地址、路由多个事件，所以从第一个事件起有 10 秒合并窗口（`EVENT_SETTLE`）：窗口内到达的事件先攒着，合并成窗口结束时的**一次**提前检查，“立即检查”不受这个窗口限制。唤醒或网络变化触发的检查如果所有认证站点都只在传输层失败（DNS、无路由、连接超时），会按 5/10/15/20 秒线性退避重试，20 秒档最多再重试 2 次（连同 20 秒档共 6 次重试），期间不提交登录，也不把传输失败记入区域冷却；重试耗尽才报认证入口不可达。请求失败时日志会保留超时/域名解析/无法连接等具体类别。
 6. 外网连通性单独探测，不把外网探测结果当成校园网认证结果。
 
-教学区直接实现共享核心中的 Srun 协议；vendor 的 Linux 桌面版另外使用学校官方 `portal` 可执行文件进行教学区认证。学校调整认证页面或协议时，Rust 版本也可能需要更新。
+教学区直接实现共享核心中的 Srun 协议；上游项目的 Linux 桌面版另外使用学校官方 `portal` 可执行文件进行教学区认证。学校调整认证页面或协议时，Rust 版本也可能需要更新。
 
 ## 许可证
 
@@ -125,12 +125,14 @@ WantedBy=multi-user.target
 
 ## 验证
 
+目前仅在 Windows 上完成粤海校区宿舍校园网的实测验证，其余环境均未实测。
+
+代码级检查：
+
 ```bash
 cargo fmt --all -- --check
 cargo test --all-targets
 cargo clippy --all-targets -- -D warnings
 ```
 
-Windows 包的打包/解包可以在这台机器上验证（不需要 Windows）：`cargo build --bins` 后把三个二进制按自解压格式拼起来，跑 `--extract-to <dir>`，再和原始文件 `cmp`——三段都应逐字节一致。
-
-其中 Srun 加密及登录参数测试使用 vendor Python 实现生成的已知结果对照，不会连接认证服务器。
+其中 Srun 加密及登录参数测试使用上游 Python 实现生成的已知结果对照，不会连接认证服务器。
