@@ -4,6 +4,7 @@ use md5::{Digest, Md5};
 use reqwest::blocking::{Client, Response};
 use reqwest::redirect::Policy;
 use reqwest::{StatusCode, Url};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha1::Sha1;
 #[cfg(feature = "http-dump")]
@@ -13,16 +14,59 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub mod events;
+pub mod instance;
+pub mod ipc;
+pub mod programs;
+#[cfg(target_os = "windows")]
+pub mod registry;
+pub mod secret;
+pub mod service;
+pub mod session;
+pub mod shortcut;
 pub mod startup;
 pub mod storage;
 pub mod tray;
+
+/// 程序版本；界面与引擎分处两个进程，靠它判断是否同一次构建。
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const TEACHING: &str = "https://net.szu.edu.cn";
 const DORM: &str = "http://172.30.255.42";
 const TEACHING_NAME: &str = "教学区 / 深澜";
 const DORM_NAME: &str = "宿舍区 / Dr.COM";
 
-#[derive(Clone, Debug)]
+/// 两个校园网认证网关。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Portal {
+    /// 教学区 / 深澜。
+    Teaching,
+    /// 宿舍区 / Dr.COM。
+    Dorm,
+}
+
+impl Portal {
+    /// 自动模式下按这个顺序尝试。
+    pub const ALL: [Portal; 2] = [Portal::Teaching, Portal::Dorm];
+
+    /// 日志和界面里用的显示名。
+    pub fn name(self) -> &'static str {
+        match self {
+            Portal::Teaching => TEACHING_NAME,
+            Portal::Dorm => DORM_NAME,
+        }
+    }
+
+    /// 按网关区分的固定长度数组里的下标。
+    pub fn index(self) -> usize {
+        match self {
+            Portal::Teaching => 0,
+            Portal::Dorm => 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     pub username: String,
     pub password: String,
@@ -34,7 +78,7 @@ pub struct Settings {
     pub cooldown: Duration,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
     #[default]
     Auto,
@@ -42,53 +86,188 @@ pub enum Mode {
     Dorm,
 }
 
+impl Mode {
+    /// 界面上的按钮文案。
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Auto => "自动",
+            Mode::Teaching => "教学区",
+            Mode::Dorm => "宿舍区",
+        }
+    }
+
+    /// 该模式要尝试的网关，按尝试顺序。
+    pub fn portals(self) -> Vec<Portal> {
+        match self {
+            Mode::Auto => Portal::ALL.to_vec(),
+            Mode::Teaching => vec![Portal::Teaching],
+            Mode::Dorm => vec![Portal::Dorm],
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct OnlineStatus {
-    pub portal: &'static str,
+    pub portal: Portal,
     pub account: String,
     pub ip: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CheckState {
+    /// 本机 IP 上已有在线会话。
+    Online,
+    /// 查询到入口，但没有在线记录。
+    Offline,
+    /// 账号需要人工处理（密码错误等），不再自动重试。
+    NeedsAttention,
+    /// 认证入口不可达。
+    Unreachable,
+}
+
+impl CheckState {
+    /// 日志和界面里用的中文标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            CheckState::Online => "已在线",
+            CheckState::Offline => "未在线",
+            CheckState::NeedsAttention => "需要人工处理",
+            CheckState::Unreachable => "认证入口不可达",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CheckResult {
-    pub state: &'static str,
+    pub state: CheckState,
     pub message: String,
-    pub portal: String,
+    pub portal: Option<Portal>,
     pub account: String,
     pub ip: String,
 }
 
-#[derive(Clone, Debug)]
+/// 下一轮检查由什么触发。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeCause {
+    /// 到达检查间隔。
+    Interval,
+    /// 点了「立即检查」。
+    Manual,
+    /// 平台事件（休眠恢复 / 网络变化）。
+    Event(events::Wake),
+}
+
+impl WakeCause {
+    /// 日志里的一句话。
+    pub fn label(self) -> &'static str {
+        match self {
+            WakeCause::Interval => "到达检查间隔，开始下一轮检查。",
+            WakeCause::Manual => "按“立即检查”请求，开始检查。",
+            WakeCause::Event(wake) => match (wake.resume, wake.network) {
+                (true, true) => "系统从休眠中恢复、网络也发生变化，提前检查。",
+                (true, false) => "系统从休眠中恢复，提前检查。",
+                (false, true) => "网络发生变化，提前检查。",
+                (false, false) => "收到系统事件，提前检查。",
+            },
+        }
+    }
+}
+
 pub struct CheckSnapshot {
     pub result: CheckResult,
-    pub internet_state: String,
+    pub internet_state: InternetState,
     /// 本次检查的过程记录（状态查询、登录尝试），供界面日志展示。
     pub trace: Vec<String>,
     /// 本轮实际提交过的登录尝试，供上层累计失败次数。
     pub attempts: Vec<LoginAttempt>,
 }
 
+/// 外网连通性探测结果。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InternetState {
+    /// 还没探测过。
+    #[default]
+    Unknown,
+    Online,
+    Offline,
+}
+
+impl InternetState {
+    pub fn label(self) -> &'static str {
+        match self {
+            InternetState::Unknown => "尚未探测",
+            InternetState::Online => "正常",
+            InternetState::Offline => "不可用",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct LoginAttempt {
-    pub portal: &'static str,
+    pub portal: Portal,
     pub ok: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// 网络请求没有拿到认证站点的响应，不算一次登录失败。
+    Transport,
+    /// 本轮失败，下一轮可以重试。
+    Retryable,
+    /// 需要人工处理（密码错误、账号锁定等），暂停自动重试。
+    NeedsAttention,
+}
+
 #[derive(Debug)]
-pub struct KeepaliveError(pub String);
+pub struct KeepaliveError {
+    pub kind: ErrorKind,
+    pub message: String,
+}
 
 type Result<T> = std::result::Result<T, KeepaliveError>;
 
 impl std::fmt::Display for KeepaliveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 impl std::error::Error for KeepaliveError {}
 
 fn error(message: impl Into<String>) -> KeepaliveError {
-    KeepaliveError(message.into())
+    KeepaliveError {
+        kind: ErrorKind::Retryable,
+        message: message.into(),
+    }
+}
+
+fn attention(message: impl Into<String>) -> KeepaliveError {
+    KeepaliveError {
+        kind: ErrorKind::NeedsAttention,
+        message: message.into(),
+    }
+}
+
+fn transport(message: impl Into<String>) -> KeepaliveError {
+    KeepaliveError {
+        kind: ErrorKind::Transport,
+        message: message.into(),
+    }
+}
+
+/// 请求没有完成时留下失败类别和原因（去掉 URL：登录请求的 query 里带密码）。
+fn request_error(error: reqwest::Error) -> KeepaliveError {
+    let kind = if error.is_timeout() {
+        "超时"
+    } else if error.is_dns() {
+        "域名解析失败"
+    } else if error.is_connect() {
+        "无法连接"
+    } else {
+        "请求失败"
+    };
+    let detail = error.without_url();
+    transport(format!("连接认证站点失败或超时（{kind}：{detail}）。"))
 }
 
 fn allowed_url(url: &Url) -> bool {
@@ -133,7 +312,7 @@ fn response_text(mut response: Response) -> Result<(String, StatusCode, Option<S
         .by_ref()
         .take(1_000_001)
         .read_to_end(&mut bytes)
-        .map_err(|_| error("读取认证站点响应失败。"))?;
+        .map_err(|error| transport(format!("读取认证站点响应失败：{error}。")))?;
     if bytes.len() > 1_000_000 {
         return Err(error("认证站点响应过大，已停止解析。"));
     }
@@ -185,7 +364,7 @@ impl PortalHttp {
                 )
                 .header(reqwest::header::CACHE_CONTROL, "no-cache")
                 .send()
-                .map_err(|_| error("连接认证站点失败或超时。"))?;
+                .map_err(request_error)?;
             let (text, status, location) = response_text(response)?;
             #[cfg(feature = "http-dump")]
             {
@@ -417,8 +596,8 @@ fn parse_teaching_config(page: &str) -> Result<Map<String, Value>> {
     ]))
 }
 
-fn parse_status(portal: &'static str, data: &Value) -> Option<OnlineStatus> {
-    let (ok, account, ip) = if portal == "teaching" {
+fn parse_status(portal: Portal, data: &Value) -> Option<OnlineStatus> {
+    let (ok, account, ip) = if portal == Portal::Teaching {
         let ip = value_string(data.get("online_ip").unwrap_or(&Value::Null));
         let ip = if ip.is_empty() {
             value_string(data.get("user_ip").unwrap_or(&Value::Null))
@@ -494,14 +673,6 @@ fn redacted_url(url: &Url) -> String {
     copy.to_string()
 }
 
-fn portal_name(portal: &str) -> &'static str {
-    if portal == "teaching" {
-        TEACHING_NAME
-    } else {
-        DORM_NAME
-    }
-}
-
 fn auth_failure(data: &Value) -> KeepaliveError {
     let mut fragments = Vec::new();
     for key in [
@@ -533,7 +704,7 @@ fn auth_failure(data: &Value) -> KeepaliveError {
         ("E2611", "设备与账号绑定不匹配"),
     ] {
         if text.to_uppercase().contains(code) {
-            return error(format!("{code}：{meaning}；自动重试已暂停。"));
+            return attention(format!("{code}：{meaning}；自动重试已暂停。"));
         }
     }
     let lower = text.to_lowercase();
@@ -550,7 +721,7 @@ fn auth_failure(data: &Value) -> KeepaliveError {
     .iter()
     .any(|s| lower.contains(s))
     {
-        return error("认证提示账号、密码或验证问题；自动重试已暂停。请到认证网页确认。");
+        return attention("认证提示账号、密码或验证问题；自动重试已暂停。请到认证网页确认。");
     }
     error("认证失败；本轮不会重复提交密码。")
 }
@@ -628,7 +799,7 @@ fn teaching_discover(http: &PortalHttp) -> Result<(Map<String, Value>, String, U
 
 fn teaching_status(http: &PortalHttp) -> Result<Option<OnlineStatus>> {
     let data = http.json(&(TEACHING.to_owned() + "/cgi-bin/rad_user_info"), &[])?;
-    Ok(parse_status("teaching", &data))
+    Ok(parse_status(Portal::Teaching, &data))
 }
 
 fn teaching_script_source(page: &str) -> Option<&str> {
@@ -915,7 +1086,7 @@ fn dorm_discover(http: &PortalHttp) -> Result<Map<String, Value>> {
 
 fn dorm_status(http: &PortalHttp) -> Result<Option<OnlineStatus>> {
     let data = http.json(&(DORM.to_owned() + "/drcom/chkstatus"), &[])?;
-    Ok(parse_status("dorm", &data))
+    Ok(parse_status(Portal::Dorm, &data))
 }
 
 fn dorm_login(http: &PortalHttp, username: &str, password: &str) -> Result<()> {
@@ -1044,10 +1215,17 @@ pub fn check(
     settings: &Settings,
     allow_login: bool,
     stopped: &AtomicBool,
-    login_order: &[&str],
+    login_order: &[Portal],
+    wait_for_network: bool,
 ) -> Result<(CheckResult, Vec<String>, Vec<LoginAttempt>)> {
     #[cfg_attr(not(feature = "http-dump"), allow(unused_mut))]
-    let mut outcome = check_inner(settings, allow_login, stopped, login_order);
+    let mut outcome = check_inner(
+        settings,
+        allow_login,
+        stopped,
+        login_order,
+        wait_for_network,
+    );
     #[cfg(feature = "http-dump")]
     if let Ok((_, trace, _)) = &mut outcome {
         trace.append(&mut take_http_dump());
@@ -1059,7 +1237,8 @@ fn check_inner(
     settings: &Settings,
     allow_login: bool,
     stopped: &AtomicBool,
-    login_order: &[&str],
+    login_order: &[Portal],
+    wait_for_network: bool,
 ) -> Result<(CheckResult, Vec<String>, Vec<LoginAttempt>)> {
     let mut trace = Vec::new();
     let mut attempts = Vec::new();
@@ -1068,46 +1247,71 @@ fn check_inner(
     }
     let teaching_http = PortalHttp::new();
     let dorm_http = PortalHttp::new();
-    let selected = match settings.mode {
-        Mode::Auto => vec!["teaching", "dorm"],
-        Mode::Teaching => vec!["teaching"],
-        Mode::Dorm => vec!["dorm"],
-    };
-    let mut available = Vec::new();
-    let mut online = Vec::new();
-    for portal in &selected {
-        if stopped.load(Ordering::Relaxed) {
-            return Err(error("已停止。"));
-        }
-        let (name, result) = if *portal == "teaching" {
-            (TEACHING_NAME, teaching_status(&teaching_http))
-        } else {
-            (DORM_NAME, dorm_status(&dorm_http))
-        };
-        match result {
-            Ok(status) => {
-                available.push(*portal);
-                if let Some(status) = status {
-                    trace.push(format!(
-                        "{name}：在线用户 {}，IP {}",
-                        status.account, status.ip
-                    ));
-                    online.push(status);
-                } else {
-                    trace.push(format!("{name}：当前未发现在线记录。"));
+    let selected = settings.mode.portals();
+    let mut retry = 0usize;
+    let (available, online) = loop {
+        let mut available = Vec::new();
+        let mut online = Vec::new();
+        let mut transport_only = true;
+        for &portal in &selected {
+            if stopped.load(Ordering::Relaxed) {
+                return Err(error("已停止。"));
+            }
+            let result = match portal {
+                Portal::Teaching => teaching_status(&teaching_http),
+                Portal::Dorm => dorm_status(&dorm_http),
+            };
+            match result {
+                Ok(status) => {
+                    transport_only = false;
+                    available.push(portal);
+                    if let Some(status) = status {
+                        trace.push(format!(
+                            "{}：在线用户 {}，IP {}",
+                            portal.name(),
+                            status.account,
+                            status.ip
+                        ));
+                        online.push(status);
+                    } else {
+                        trace.push(format!("{}：当前未发现在线记录。", portal.name()));
+                    }
+                }
+                Err(problem) => {
+                    if problem.kind != ErrorKind::Transport {
+                        transport_only = false;
+                    }
+                    trace.push(format!("{}：状态查询失败：{problem}", portal.name()));
                 }
             }
-            Err(problem) => trace.push(format!("{name}：状态查询失败：{problem}")),
         }
-    }
+        if !available.is_empty()
+            || !wait_for_network
+            || !transport_only
+            || retry == WAKE_RETRY_DELAYS.len()
+        {
+            break (available, online);
+        }
+        let delay = WAKE_RETRY_DELAYS[retry];
+        trace.push(format!(
+            "认证站点尚未就绪，{} 秒后重试（{}/{}）。",
+            delay.as_secs(),
+            retry + 1,
+            WAKE_RETRY_DELAYS.len()
+        ));
+        retry += 1;
+        if !sleep_unless_stopped(delay, stopped) {
+            return Err(error("已停止。"));
+        }
+    };
     // 状态接口按请求来源返回本机会话；借道别的设备（热点共享）时同样说明本机
     // 已有可用出口，所以只要有记录就当在线，不再区分这条会话是不是本机登录的。
     if let Some(status) = online.first() {
         return Ok((
             CheckResult {
-                state: "online",
-                message: format!("已在线：本机出口 IP {} 上的会话在线。", status.ip),
-                portal: status.portal.into(),
+                state: CheckState::Online,
+                message: format!("本机已有在线会话（IP {}）。", status.ip),
+                portal: Some(status.portal),
                 account: status.account.clone(),
                 ip: status.ip.clone(),
             },
@@ -1119,12 +1323,12 @@ fn check_inner(
         return Ok((
             CheckResult {
                 state: if available.is_empty() {
-                    "unreachable"
+                    CheckState::Unreachable
                 } else {
-                    "offline"
+                    CheckState::Offline
                 },
                 message: "未发现当前账号的在线记录。".into(),
-                portal: String::new(),
+                portal: None,
                 account: String::new(),
                 ip: String::new(),
             },
@@ -1135,9 +1339,9 @@ fn check_inner(
     if allow_login && (settings.username.is_empty() || settings.password.is_empty()) {
         return Ok((
             CheckResult {
-                state: "needs_attention",
+                state: CheckState::NeedsAttention,
                 message: "请输入账号密码后再开始保活。".into(),
-                portal: String::new(),
+                portal: None,
                 account: String::new(),
                 ip: String::new(),
             },
@@ -1151,31 +1355,26 @@ fn check_inner(
             return Err(error("已停止。"));
         }
         if !login_order.contains(&portal) {
-            trace.push(format!("{}：本轮跳过登录（冷却中）。", portal_name(portal)));
+            trace.push(format!("{}：本轮跳过登录（冷却中）。", portal.name()));
             continue;
         }
-        let (name, login, status_fn) = if portal == "teaching" {
-            (
-                TEACHING_NAME,
-                teaching_login(&teaching_http, &settings.username, &settings.password),
-                teaching_status as fn(&PortalHttp) -> Result<Option<OnlineStatus>>,
-            )
-        } else {
-            (
-                DORM_NAME,
-                dorm_login(&dorm_http, &settings.username, &settings.password),
-                dorm_status as fn(&PortalHttp) -> Result<Option<OnlineStatus>>,
-            )
+        let login = match portal {
+            Portal::Teaching => {
+                teaching_login(&teaching_http, &settings.username, &settings.password)
+            }
+            Portal::Dorm => dorm_login(&dorm_http, &settings.username, &settings.password),
         };
         if let Err(problem) = login {
-            trace.push(format!("{name} 登录未完成：{problem}"));
-            attempts.push(LoginAttempt { portal, ok: false });
-            if problem.0.contains("自动重试已暂停") {
+            trace.push(format!("{} 登录未完成：{problem}", portal.name()));
+            if problem.kind != ErrorKind::Transport {
+                attempts.push(LoginAttempt { portal, ok: false });
+            }
+            if problem.kind == ErrorKind::NeedsAttention {
                 return Ok((
                     CheckResult {
-                        state: "needs_attention",
+                        state: CheckState::NeedsAttention,
                         message: problem.to_string(),
-                        portal: portal.to_owned(),
+                        portal: Some(portal),
                         account: String::new(),
                         ip: String::new(),
                     },
@@ -1186,6 +1385,7 @@ fn check_inner(
             continue;
         }
         let mut reason = String::from("在线状态接口没有返回在线记录");
+        let mut transport_only = true;
         for _ in 0..3 {
             for _ in 0..10 {
                 if stopped.load(Ordering::Relaxed) {
@@ -1193,18 +1393,18 @@ fn check_inner(
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            match status_fn(if portal == "teaching" {
-                &teaching_http
-            } else {
-                &dorm_http
-            }) {
+            let status = match portal {
+                Portal::Teaching => teaching_status(&teaching_http),
+                Portal::Dorm => dorm_status(&dorm_http),
+            };
+            match status {
                 Ok(Some(status)) => {
                     attempts.push(LoginAttempt { portal, ok: true });
                     return Ok((
                         CheckResult {
-                            state: "online",
-                            message: "登录成功，并已通过在线状态接口确认。".into(),
-                            portal: portal.to_owned(),
+                            state: CheckState::Online,
+                            message: "登录成功。".into(),
+                            portal: Some(portal),
                             account: status.account,
                             ip: status.ip,
                         },
@@ -1212,22 +1412,35 @@ fn check_inner(
                         attempts,
                     ));
                 }
-                Ok(None) => reason = String::from("在线状态接口没有返回在线记录"),
-                Err(problem) => reason = format!("在线状态查询失败：{problem}"),
+                Ok(None) => {
+                    transport_only = false;
+                    reason = String::from("在线状态接口没有返回在线记录");
+                }
+                Err(problem) => {
+                    if problem.kind != ErrorKind::Transport {
+                        transport_only = false;
+                    }
+                    reason = format!("在线状态查询失败：{problem}");
+                }
             }
         }
-        trace.push(format!("{name} 未能通过在线接口确认登录结果（{reason}）。"));
-        attempts.push(LoginAttempt { portal, ok: false });
+        trace.push(format!(
+            "{} 未能通过在线接口确认登录结果（{reason}）。",
+            portal.name()
+        ));
+        if !transport_only {
+            attempts.push(LoginAttempt { portal, ok: false });
+        }
     }
     Ok((
         CheckResult {
             state: if had_available {
-                "offline"
+                CheckState::Offline
             } else {
-                "unreachable"
+                CheckState::Unreachable
             },
-            message: "未能确认登录成功；请检查网络或打开认证网页。".into(),
-            portal: String::new(),
+            message: "未能确认登录结果；请检查网络或打开认证网页。".into(),
+            portal: None,
             account: String::new(),
             ip: String::new(),
         },
@@ -1236,7 +1449,7 @@ fn check_inner(
     ))
 }
 
-fn internet_probe() -> &'static str {
+fn internet_probe() -> InternetState {
     let client = Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(4))
@@ -1267,55 +1480,103 @@ fn internet_probe() -> &'static str {
                 .is_ok()
                 && bytes == body
             {
-                return "online";
+                return InternetState::Online;
             }
         }
     }
-    "offline"
+    InternetState::Offline
+}
+
+/// 平台事件往往连着来（一次重连会依次触发链路、地址、路由多次变化，唤醒后的
+/// 事件也会分散在几秒里）：从第一个事件起攒 10 秒，窗口内的事件合并成一次提前检查。
+const EVENT_SETTLE: Duration = Duration::from_secs(10);
+
+/// 唤醒或网络变化后的检查在认证站点完全没有响应时的退避间隔：
+/// 线性增大到 20 秒后保持，到 20 秒档最多再重试 2 次（连同 20 秒档共 6 次重试）。
+const WAKE_RETRY_DELAYS: [Duration; 6] = [
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(15),
+    Duration::from_secs(20),
+    Duration::from_secs(20),
+    Duration::from_secs(20),
+];
+
+fn manual_check(check_now: Option<&AtomicBool>) -> bool {
+    check_now.is_some_and(|signal| signal.swap(false, Ordering::Relaxed))
+}
+
+/// 等一段时间；中途被要求停止就立刻返回 false。
+fn sleep_unless_stopped(duration: Duration, stopped: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    while !stopped.load(Ordering::Relaxed) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+    false
 }
 
 fn sleep_until_check(
     interval: Duration,
     stopped: &AtomicBool,
     check_now: Option<&AtomicBool>,
-) -> bool {
-    let deadline = Instant::now() + interval;
-    let mut previous_mono = Instant::now();
+) -> Option<WakeCause> {
+    let start = Instant::now();
+    let deadline = start + interval;
+    let mut pending: Option<events::Wake> = None;
+    let mut settle_at: Option<Instant> = None;
+    let mut previous_mono = start;
     let mut previous_wall = SystemTime::now();
     while !stopped.load(Ordering::Relaxed) {
-        if check_now.is_some_and(|signal| signal.swap(false, Ordering::Relaxed)) {
-            return true;
+        if manual_check(check_now) {
+            return Some(WakeCause::Manual);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return true;
+            return Some(match pending {
+                Some(wake) => WakeCause::Event(wake),
+                None => WakeCause::Interval,
+            });
         }
         std::thread::sleep(remaining.min(Duration::from_millis(500)));
         if stopped.load(Ordering::Relaxed) {
-            return false;
+            return None;
         }
-        if check_now.is_some_and(|signal| signal.swap(false, Ordering::Relaxed)) {
-            return true;
+        if manual_check(check_now) {
+            return Some(WakeCause::Manual);
+        }
+        if let Some(wake) = events::take_wake() {
+            pending = Some(pending.map_or(wake, |pending| pending.merge(wake)));
+            settle_at.get_or_insert_with(|| Instant::now() + EVENT_SETTLE);
         }
         // 休眠期间单调钟不走、墙钟照走，两者差值突然变大就说明系统刚睡醒。
         let mono = Instant::now();
         let wall = SystemTime::now();
-        let wall_elapsed = wall.duration_since(previous_wall).unwrap_or_default();
-        let mono_elapsed = mono.duration_since(previous_mono);
-        if wall_elapsed > mono_elapsed + Duration::from_secs(20) {
-            return true;
+        if wall.duration_since(previous_wall).unwrap_or_default()
+            > mono.duration_since(previous_mono) + Duration::from_secs(20)
+        {
+            pending = Some(pending.unwrap_or_default().merge(events::Wake::RESUME));
+            settle_at.get_or_insert_with(|| Instant::now() + EVENT_SETTLE);
         }
         previous_mono = mono;
         previous_wall = wall;
+        if let (Some(wake), Some(at)) = (pending, settle_at)
+            && Instant::now() >= at
+        {
+            return Some(WakeCause::Event(wake));
+        }
     }
-    false
+    None
 }
 
 pub fn wait_for_next_check(
     interval: Duration,
     stopped: &AtomicBool,
     check_now: &AtomicBool,
-) -> bool {
+) -> Option<WakeCause> {
     sleep_until_check(interval, stopped, Some(check_now))
 }
 
@@ -1323,69 +1584,26 @@ pub fn check_once(
     settings: &Settings,
     allow_login: bool,
     stopped: &AtomicBool,
-    login_order: &[&str],
+    login_order: &[Portal],
+    wait_for_network: bool,
 ) -> std::result::Result<CheckSnapshot, KeepaliveError> {
-    let (result, trace, attempts) = check(settings, allow_login, stopped, login_order)?;
+    let (result, trace, attempts) = check(
+        settings,
+        allow_login,
+        stopped,
+        login_order,
+        wait_for_network,
+    )?;
     if stopped.load(Ordering::Relaxed) {
         return Err(error("已停止。"));
     }
-    let internet_state = internet_probe().to_owned();
+    let internet_state = internet_probe();
     Ok(CheckSnapshot {
         result,
         internet_state,
         trace,
         attempts,
     })
-}
-
-pub fn run(settings: Settings, once: bool, check_only: bool, stopped: &AtomicBool) -> Result<()> {
-    loop {
-        if stopped.load(Ordering::Relaxed) {
-            break;
-        }
-        println!("\n[{}] 检查校园网认证状态……", chrono_now());
-        match check(&settings, !check_only, stopped, &["teaching", "dorm"]) {
-            Ok((result, trace, _attempts)) => {
-                for line in &trace {
-                    println!("  {line}");
-                }
-                println!("  认证结果：{} - {}", result.state, result.message);
-                if !result.portal.is_empty() {
-                    println!(
-                        "  认证区域：{}；账号：{}；IP：{}",
-                        result.portal, result.account, result.ip
-                    );
-                }
-                println!("  外网连接：{}", internet_probe());
-                if result.state == "needs_attention" {
-                    return Err(error("账号需要人工处理，已暂停自动重试。"));
-                }
-            }
-            Err(problem) => println!("  检查失败：{problem}"),
-        }
-        if once {
-            break;
-        }
-        println!(
-            "  下次定时检查：{} 分钟后（唤醒后提前检查）",
-            settings.interval.as_secs_f64() / 60.0
-        );
-        if !sleep_until_check(settings.interval, stopped, None) {
-            break;
-        }
-    }
-    Ok(())
-}
-
-fn chrono_now() -> String {
-    // Keep dependencies small; use local time supplied by the `date` utility when available.
-    std::process::Command::new("date")
-        .arg("+%Y-%m-%d %H:%M:%S %z")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .unwrap_or_else(|| "本地时间".into())
 }
 
 #[cfg(test)]
@@ -1452,21 +1670,21 @@ mod tests {
     fn online_status_requires_success_and_valid_ip() {
         assert!(
             parse_status(
-                "teaching",
+                Portal::Teaching,
                 &json!({"error":"ok","user_name":"test","online_ip":"172.31.1.2"})
             )
             .is_some()
         );
         assert!(
             parse_status(
-                "teaching",
+                Portal::Teaching,
                 &json!({"error":"ok","user_name":"test","online_ip":"127.0.0.1"})
             )
             .is_none()
         );
         assert!(
             parse_status(
-                "dorm",
+                Portal::Dorm,
                 &json!({"result":1,"uid":"test","v4ip":"172.31.1.2"})
             )
             .is_some()
@@ -1477,21 +1695,33 @@ mod tests {
     fn online_status_requires_valid_ip() {
         assert!(
             parse_status(
-                "dorm",
+                Portal::Dorm,
                 &json!({"result":1,"uid":"6220012345","v4ip":"172.30.34.70"})
             )
             .is_some()
         );
         assert!(
             parse_status(
-                "dorm",
+                Portal::Dorm,
                 &json!({"result":1,"uid":"6220012345","v4ip":"10.0.0.1"})
             )
             .is_some()
         );
         assert!(
-            parse_status("dorm", &json!({"result":0,"uid":"x","v4ip":"172.30.34.70"})).is_none()
+            parse_status(
+                Portal::Dorm,
+                &json!({"result":0,"uid":"x","v4ip":"172.30.34.70"})
+            )
+            .is_none()
         );
+    }
+
+    #[test]
+    fn second_instance_is_refused() {
+        let first = instance::acquire().expect("应拿到实例锁");
+        assert!(instance::acquire().is_none(), "第二个实例应该被拒绝");
+        drop(first);
+        assert!(instance::acquire().is_some(), "锁释放后应能再次拿到");
     }
 
     #[test]
@@ -1503,5 +1733,56 @@ mod tests {
         assert!(!allowed_url(
             &Url::parse("https://user:pw@net.szu.edu.cn/").unwrap()
         ));
+    }
+}
+
+#[cfg(test)]
+mod ipc_tests {
+    use std::time::Duration;
+
+    use crate::ipc::{Client, Server};
+    use crate::session::{Command, Session, State};
+
+    fn recv_within(client: &Client) -> State {
+        smol::block_on(async {
+            let received = smol::future::or(async { client.states.recv().await.ok() }, async {
+                smol::Timer::after(Duration::from_secs(5)).await;
+                None
+            })
+            .await;
+            received.expect("5 秒内应当收到状态").as_ref().clone()
+        })
+    }
+
+    #[test]
+    fn engine_and_client_exchange_state() {
+        let session = Session::start();
+        let server = std::sync::Arc::new(Server::bind().expect("绑定端口"));
+        server.spawn(session.sender());
+        let changes = session.changes.clone();
+        let broadcast = server.clone();
+        std::thread::spawn(move || {
+            while let Ok(state) = changes.recv_blocking() {
+                broadcast.publish(state);
+            }
+        });
+
+        let client = Client::connect().expect("连上引擎");
+        let first = recv_within(&client);
+        assert_eq!(first.logs.len(), 1, "连上就收到当前状态");
+        assert_eq!(first.version, crate::VERSION, "状态里带引擎版本");
+
+        client
+            .send(Command::Note("来自界面".to_owned()))
+            .expect("命令要发得出去");
+        let mut found = false;
+        for _ in 0..5 {
+            let state = recv_within(&client);
+            if state.logs.last().map(|entry| entry.text.as_str()) == Some("来自界面") {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "界面发的命令应当回到状态里");
     }
 }

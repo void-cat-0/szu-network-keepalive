@@ -1,0 +1,12 @@
+{
+  "gpui-pre-windows": {
+    "0.3.15": {
+      "file": "gpui-pre-windows-0.3.15.rs.gz",
+      "bytes_sha256": "3e1dabcc44961c554505c290e7de909a206d54ae1c9fce3c1850b752c8cccc0d",
+      "shaders": {
+        "shaders.hlsl": "fbfce2de66d9f28316e0ee91ea4d7af73055540d242804bab613ef2daa8d1588",
+        "alpha_correction.hlsl": "d37b106f1266b40a0e17478455dfaac1205214f597e23fbd0a26455c49806bf4"
+      }
+    }
+  }
+}

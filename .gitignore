@@ -1,2 +1,21 @@
-/target
-/vendor
+# Cargo 构建产物
+/target/
+
+# 打包产物（tools/build-windows.sh 生成的安装包）
+/dist/
+
+# 本地 vendor 参考仓库（自身带 .git，不纳入本仓库）
+/vendor/
+
+# 本地运行/排障输出
+*.log
+http-dump.log
+
+# 编辑器与系统临时文件
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

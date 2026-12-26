@@ -2,6 +2,7 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use keyring::Entry;
 use serde_json::{Value, json};
@@ -55,7 +56,33 @@ impl std::fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// 服务模式：配置、凭据、日志、端点全部落到机器级目录，由服务以 SYSTEM / root 写，
+/// 普通用户只读。
+static MACHINE_SCOPE: AtomicBool = AtomicBool::new(false);
+
+/// 切到机器级目录。`--service` 角色在启动最开始时调用一次。
+pub fn use_machine_scope() {
+    MACHINE_SCOPE.store(true, Ordering::Relaxed);
+}
+
+fn machine_scope() -> bool {
+    MACHINE_SCOPE.load(Ordering::Relaxed)
+}
+
+/// 机器级目录：Windows 在 `%ProgramData%`，Linux 在 `/var/lib`。
+pub fn machine_dir() -> PathBuf {
+    if cfg!(target_os = "windows") {
+        PathBuf::from(env::var_os("PROGRAMDATA").unwrap_or_else(|| "C:\\ProgramData".into()))
+            .join("szu-network-keepalive")
+    } else {
+        PathBuf::from("/var/lib/szu-network-keepalive")
+    }
+}
+
 pub fn config_dir() -> PathBuf {
+    if machine_scope() {
+        return machine_dir();
+    }
     let config_home = if cfg!(target_os = "windows") {
         PathBuf::from(env::var_os("APPDATA").unwrap_or_else(|| ".".into()))
     } else {
@@ -70,6 +97,36 @@ pub fn config_dir() -> PathBuf {
 
 fn settings_path() -> PathBuf {
     config_dir().join("settings.json")
+}
+
+/// 服务模式的设置优先：界面只知道服务用的那份。
+fn settings_paths() -> [PathBuf; 2] {
+    [machine_dir().join("settings.json"), settings_path()]
+}
+
+const SERVICE_LOG: &str = "service.log";
+const SERVICE_LOG_LIMIT: u64 = 1024 * 1024;
+const SERVICE_LOG_BACKUPS: usize = 2;
+
+/// 往机器级日志追加一行；超过 1 MiB 滚动成 `.1`、`.2`，总占用固定 3 MiB。
+pub fn append_log(line: &str) {
+    let directory = config_dir();
+    let _ = fs::create_dir_all(&directory);
+    let path = directory.join(SERVICE_LOG);
+    if fs::metadata(&path).is_ok_and(|meta| meta.len() > SERVICE_LOG_LIMIT) {
+        let _ = fs::remove_file(directory.join(format!("{SERVICE_LOG}.{SERVICE_LOG_BACKUPS}")));
+        for index in (1..SERVICE_LOG_BACKUPS).rev() {
+            let _ = fs::rename(
+                directory.join(format!("{SERVICE_LOG}.{index}")),
+                directory.join(format!("{SERVICE_LOG}.{}", index + 1)),
+            );
+        }
+        let _ = fs::rename(&path, directory.join(format!("{SERVICE_LOG}.1")));
+    }
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) else {
+        return;
+    };
+    let _ = writeln!(file, "{line}");
 }
 
 const DUMP_FILE: &str = "http-dump.log";
@@ -93,12 +150,96 @@ pub fn append_dump(entry: &str) {
     let _ = file.write_all(entry.as_bytes());
 }
 
+const STARTUP_LOG: &str = "startup.log";
+const STARTUP_LOG_LIMIT: u64 = 256 * 1024;
+
+/// 启动阶段的诊断日志。开机自启时界面不出现，出问题只能靠这个文件。
+pub fn append_startup(message: &str) {
+    let path = config_dir().join(STARTUP_LOG);
+    let _ = fs::create_dir_all(config_dir());
+    let oversize = fs::metadata(&path).is_ok_and(|meta| meta.len() > STARTUP_LOG_LIMIT);
+    let mut options = OpenOptions::new();
+    options.create(true).write(true);
+    if oversize {
+        options.truncate(true);
+    } else {
+        options.append(true);
+    }
+    let Ok(mut file) = options.open(&path) else {
+        return;
+    };
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let _ = writeln!(file, "{stamp} {message}");
+}
+
+/// 把崩溃写进 startup.log——GUI 与服务都没有控制台可看。
+pub fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        append_startup(&format!("崩溃：{info}"));
+        previous(info);
+    }));
+}
+
 fn entry() -> Result<Entry, StoreError> {
     Entry::new(SERVICE, ACCOUNT)
         .map_err(|error| StoreError::Backend(format!("无法打开系统凭据存储：{error}")))
 }
 
-pub fn load_password() -> Result<Option<String>, StoreError> {
+/// 服务模式下的密码：机器级文件 + DPAPI-NG（仅 SYSTEM 可解）/ root 0600。
+const SECRET_FILE: &str = "secret.bin";
+
+fn secret_path() -> PathBuf {
+    config_dir().join(SECRET_FILE)
+}
+
+fn load_machine_password() -> Result<Option<String>, StoreError> {
+    let bytes = match fs::read(secret_path()) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(StoreError::File(format!("无法读取已保存的密码：{error}"))),
+    };
+    let plain = crate::secret::unprotect(&bytes)
+        .map_err(|error| StoreError::Backend(format!("无法解密已保存的密码：{error}")))?;
+    String::from_utf8(plain)
+        .map(Some)
+        .map_err(|_| StoreError::Backend("已保存的密码不是有效文本。".into()))
+}
+
+fn save_machine_password(password: &str) -> Result<(), StoreError> {
+    let _ = fs::create_dir_all(config_dir());
+    let blob = crate::secret::protect(password.as_bytes())
+        .map_err(|error| StoreError::Backend(format!("无法加密要保存的密码：{error}")))?;
+    let path = secret_path();
+    let mut options = OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|error| StoreError::File(format!("无法写入已保存的密码：{error}")))?;
+    file.write_all(&blob)
+        .map_err(|error| StoreError::File(format!("无法写入已保存的密码：{error}")))?;
+    drop(file);
+    // Windows 上 DPAPI 可能不可用（那时落盘的是受限明文），DACL 是最后一道屏障：
+    // 只给 SYSTEM 与管理员，普通用户读都读不到。
+    crate::secret::restrict(&path);
+    Ok(())
+}
+
+fn delete_machine_password() -> Result<(), StoreError> {
+    match fs::remove_file(secret_path()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(StoreError::File(format!("无法删除已保存的密码：{error}"))),
+    }
+}
+
+/// 用户级密码（凭据管理器）。界面读它来预填输入框。
+pub fn load_user_password() -> Result<Option<String>, StoreError> {
     match entry()?.get_password() {
         Ok(password) => Ok(Some(password)),
         Err(keyring::Error::NoEntry) => Ok(None),
@@ -106,13 +247,27 @@ pub fn load_password() -> Result<Option<String>, StoreError> {
     }
 }
 
+pub fn load_password() -> Result<Option<String>, StoreError> {
+    if machine_scope() {
+        load_machine_password()
+    } else {
+        load_user_password()
+    }
+}
+
 pub fn save_password(password: &str) -> Result<(), StoreError> {
+    if machine_scope() {
+        return save_machine_password(password);
+    }
     entry()?
         .set_password(password)
         .map_err(|error| StoreError::Backend(format!("无法保存系统凭据：{error}")))
 }
 
 pub fn delete_password() -> Result<(), StoreError> {
+    if machine_scope() {
+        return delete_machine_password();
+    }
     match entry()?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(error) => Err(StoreError::Backend(format!("无法删除系统凭据：{error}"))),
@@ -120,7 +275,16 @@ pub fn delete_password() -> Result<(), StoreError> {
 }
 
 pub fn load_settings() -> Result<Option<SavedSettings>, StoreError> {
-    let raw = match fs::read(settings_path()) {
+    for path in settings_paths() {
+        if let Some(saved) = read_settings(&path)? {
+            return Ok(Some(saved));
+        }
+    }
+    Ok(None)
+}
+
+fn read_settings(path: &std::path::Path) -> Result<Option<SavedSettings>, StoreError> {
+    let raw = match fs::read(path) {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(StoreError::File(format!("无法读取设置文件：{error}"))),

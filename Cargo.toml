@@ -1,7 +1,10 @@
 [package]
 name = "szu-network-keepalive"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2024"
+description = "SZU 校园网保活"
+license = "GPL-3.0-only"
+build = "build.rs"
 
 [features]
 default = []
@@ -16,10 +19,16 @@ keyring = { version = "4.2", default-features = false, features = ["v1"] }
 md-5 = "0.10"
 gpui-kit = "0.12"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "cookies", "gzip", "rustls"] }
+getrandom = "0.3"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
 sha1 = "0.10"
 smol = "2"
 url = "2.5"
+
+[profile.dev]
+# 开发构建也开到 -O3：跑起来的行为和 release 接近，方便验证；分发仍用 release。
+opt-level = 3
 
 [profile.release]
 strip = true
@@ -29,9 +38,25 @@ opt-level = "s"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tray-icon = { version = "0.28", default-features = false }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_UI_Shell",
+    "Win32_Networking_WinSock",
+    "Win32_System_Power",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+zbus = "5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tray-icon = { version = "0.28", default-features = false }
